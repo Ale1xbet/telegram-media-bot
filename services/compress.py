@@ -30,6 +30,8 @@ class Video:
     duration: float | None
     codec: str | None
     has_audio: bool
+    pixel_format: str | None = None
+    audio_codec: str | None = None
 
 
 def calculate_plan(
@@ -105,23 +107,66 @@ class Compressor:
         try:
             raw = await run([
                 "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-                "-show_entries", "format=duration:stream=codec_type,codec_name:stream_disposition=attached_pic",
+                "-show_entries", "format=duration:stream=codec_type,codec_name,pix_fmt:stream_disposition=attached_pic",
                 "-of", "json", str(path),
             ], cwd=path.parent, timeout=30)
             data = json.loads(raw)
             streams = data.get("streams", [])
-            codec = next((
-                item.get("codec_name") for item in streams if item.get("codec_type") == "video"
+            video_stream = next((
+                item for item in streams if item.get("codec_type") == "video"
                 and not item.get("disposition", {}).get("attached_pic")
-            ), None)
+            ), {})
+            audio_stream = next((item for item in streams if item.get("codec_type") == "audio"), None)
             raw_duration = data.get("format", {}).get("duration")
             duration = float(raw_duration) if raw_duration not in (None, "N/A") else None
             if duration is not None and (not math.isfinite(duration) or duration <= 0):
                 duration = None
-            return Video(duration, codec, any(s.get("codec_type") == "audio" for s in streams))
+            return Video(
+                duration, video_stream.get("codec_name"), audio_stream is not None,
+                video_stream.get("pix_fmt"), audio_stream.get("codec_name") if audio_stream is not None else None,
+            )
         except (ProcessError, TimeoutError, ValueError) as error:
             logger.info("ffprobe could not inspect media error=%s", type(error).__name__)
             return Video(None, None, False)
+
+    async def prepare_video(self, source: Path, video: Video, workspace: Path) -> tuple[Path, bool]:
+        if video.codec is None:
+            raise MediaError("Не удалось прочитать видеодорожку для плеера Telegram.")
+        if source.stat().st_size > self.settings.target_bytes:
+            return await self.compress(source, video, workspace), True
+
+        copy_video = video.codec == "h264" and video.pixel_format == "yuv420p"
+        copy_audio = not video.has_audio or video.audio_codec == "aac"
+        output = workspace / "prepared.mp4"
+        command = [
+            "ffmpeg", "-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
+            "-i", str(source), "-map", "0:V:0", "-map", "0:a:0?", "-map_chapters", "-1",
+        ]
+        if copy_video:
+            command += ["-c:v", "copy", "-tag:v", "avc1"]
+        else:
+            command += [
+                "-c:v", "libx264", "-preset", self.settings.x264_preset, "-crf", "21",
+                "-pix_fmt", "yuv420p", "-vf", r"scale=-2:max(2\,trunc(min(ih\,1080)/2)*2)",
+            ]
+        command += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
+        command += ["-movflags", "+faststart", str(output)]
+        async with self.slots:
+            try:
+                await run(command, cwd=workspace, timeout=self.settings.encode_timeout_sec)
+            except TimeoutError as error:
+                raise MediaError("Не удалось подготовить видео для Telegram за отведённое время.") from error
+            except ProcessError as error:
+                logger.warning("FFmpeg could not prepare a playable MP4")
+                raise MediaError("Не удалось преобразовать видео в формат для плеера Telegram.") from error
+
+        final_size = output.stat().st_size
+        if not final_size:
+            raise MediaError("FFmpeg вернул пустой файл.")
+        if final_size <= self.settings.target_bytes:
+            return output, not (copy_video and copy_audio)
+        output.unlink()
+        return await self.compress(source, video, workspace), True
 
     async def compress(self, source: Path, video: Video, workspace: Path) -> Path:
         if video.codec is None or video.duration is None:

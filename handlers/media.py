@@ -18,7 +18,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 from config import Settings
 from services.cleanup import TempJobs
 from services.compress import Compressor, PREFLIGHT_KBPS, estimated_bytes
-from services.download import IMAGE_EXTENSIONS, Downloader, MediaError
+from services.download import IMAGE_EXTENSIONS, VIDEO_ONLY_PLATFORMS, Downloader, MediaError
 from services.platforms import Source, detect
 from services.storage import Item, Storage
 
@@ -81,7 +81,7 @@ async def send_item(
         "parse_mode": parse_mode,
     }
     if item.kind == "video":
-        method = SendVideo(video=media, supports_streaming=item.was_compressed, **arguments)
+        method = SendVideo(video=media, supports_streaming=True, **arguments)
     elif item.kind == "animation":
         method = SendAnimation(animation=media, **arguments)
     else:
@@ -91,6 +91,9 @@ async def send_item(
     for kind in ("video", "animation", "document"):
         attachment = getattr(sent, kind)
         if attachment:
+            if kind == "document" and item.kind in {"video", "animation"}:
+                logger.warning("Telegram classified video message %s as a document", sent.message_id)
+                return item.with_delivery("", item.kind)
             return item.with_delivery(attachment.file_id, kind)
     logger.warning("Telegram sent message %s without a cacheable attachment", sent.message_id)
     return item.with_delivery("", item.kind)
@@ -227,6 +230,11 @@ class MediaHandler:
         items = await self.storage.cached(message.chat.id, source.url)
         sent = []
         for item in items:
+            if item.kind == "document" and (
+                source.platform in VIDEO_ONLY_PLATFORMS or item.is_video or item.duration is not None
+            ):
+                await self.storage.invalidate(message.chat.id, source.url)
+                return sent
             try:
                 updated = await send_item(message, item, item.file_id, show_bot_link=show_bot_link)
             except TelegramBadRequest as error:
@@ -268,31 +276,27 @@ class MediaHandler:
             await self.storage.cache(message.chat.id, source.url, items)
 
     async def upload_one(self, message: Message, path: Path, folder: Path, *, show_bot_link: bool) -> Item:
+        original_path = path
         original_size = path.stat().st_size
         is_image = path.suffix.lower() in IMAGE_EXTENSIONS
         video = None if is_image else await self.compressor.probe(path)
-        was_compressed = original_size > self.settings.target_bytes
-        if was_compressed:
+        oversized = original_size > self.settings.target_bytes
+        if oversized:
             label = "изображение" if is_image else "видео"
             await message.answer(f"Сжимаю {label}… Это может занять несколько минут.")
-            if video is None:
-                path = await self.compressor.compress_image(path, folder)
-            else:
-                path = await self.compressor.compress(path, video, folder)
-        video_compatible = video and path.suffix.lower() == ".mp4" and (was_compressed or video.codec == "h264")
-        kind = "video" if video_compatible else "document"
+        was_compressed = False
+        if video is not None:
+            path, was_compressed = await self.compressor.prepare_video(path, video, folder)
+        elif oversized:
+            path = await self.compressor.compress_image(path, folder)
+            was_compressed = True
+        kind = "video" if video is not None else "document"
         item = Item(
             "", kind, original_size, path.stat().st_size, was_compressed,
             video.duration if video else None, is_video=video is not None,
         )
         try:
-            try:
-                return await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
-            except TelegramBadRequest as error:
-                if kind != "video" or "video" not in str(error).lower():
-                    raise
-                item = item.as_document()
-                return await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
+            return await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
         finally:
-            if was_compressed:
+            if path != original_path:
                 path.unlink(missing_ok=True)

@@ -2,7 +2,8 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from aiogram.methods import SendAnimation, SendDocument, SendVideo
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendAnimation, SendVideo
 from aiogram.types import Message
 
 from config import Settings
@@ -10,12 +11,12 @@ from handlers.media import MediaHandler
 from services.cleanup import TempJobs
 from services.compress import Video
 from services.platforms import detect
-from services.storage import Storage
+from services.storage import Item, Storage
 
 
 @pytest.mark.parametrize(("attachment", "resend_method"), [
     ("animation", SendAnimation),
-    ("document", SendDocument),
+    ("video", SendVideo),
 ])
 @pytest.mark.parametrize("premium", [False, True])
 def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, resend_method, premium):
@@ -26,8 +27,7 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
         "message_id": 42, "date": 0, "chat": {"id": 123, "type": "private"},
         "document": file | {"file_id": "document-id"},
     }
-    if attachment == "animation":
-        response["animation"] = file | {"width": 320, "height": 240, "duration": 12}
+    response[attachment] = file | {"width": 320, "height": 240, "duration": 12}
     sent = Message.model_validate(response)
     message = Mock()
     message.chat.id = sent.chat.id
@@ -42,7 +42,10 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
         return [path]
 
     downloader = Mock(preflight=AsyncMock(return_value=12), download=AsyncMock(side_effect=download))
-    compressor = Mock(probe=AsyncMock(return_value=Video(12, "h264", False)))
+    async def prepare(path, _video, _workspace):
+        return path, False
+
+    compressor = Mock(probe=AsyncMock(return_value=Video(12, "h264", False)), prepare_video=prepare)
 
     async def exercise():
         async with Storage(tmp_path / "test.sqlite3") as storage:
@@ -57,6 +60,7 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
         message.answer.assert_awaited_once_with("Скачиваю…")
         first, second = [call.args[0] for call in message.bot.await_args_list]
         assert isinstance(first, SendVideo)
+        assert first.supports_streaming
         assert isinstance(second, resend_method)
         assert getattr(second, attachment) == cached.file_id
         if premium:
@@ -66,6 +70,45 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
             assert first.caption == second.caption
             assert "https://t.me/ExampleBot" in second.caption
             assert "Размер" not in second.caption
+
+    asyncio.run(exercise())
+
+
+def test_youtube_refreshes_document_cache_and_never_falls_back_to_document(tmp_path):
+    settings = Settings(bot_token="123:test")
+    source = detect("https://www.youtube.com/watch?v=Example")
+    source_path = tmp_path / "input.mp4"
+    source_path.write_bytes(b"fixture")
+    prepared_path = tmp_path / "prepared.mp4"
+    message = Mock()
+    message.chat.id = 123
+    message.is_topic_message = False
+    message.answer = AsyncMock()
+
+    async def prepare(path, video, folder):
+        assert path == source_path and video.codec == "vp9"
+        prepared_path.write_bytes(b"prepared")
+        return prepared_path, True
+
+    async def reject_video(method, **_kwargs):
+        assert isinstance(method, SendVideo)
+        assert method.video.path == prepared_path
+        raise TelegramBadRequest(method=method, message="VIDEO_CONTENT_TYPE_INVALID")
+
+    message.bot = AsyncMock(side_effect=reject_video)
+    message.bot.me = AsyncMock(return_value=Mock(username="ExampleBot"))
+    downloader = Mock(preflight=AsyncMock(return_value=12), download=AsyncMock(return_value=[source_path]))
+    compressor = Mock(probe=AsyncMock(return_value=Video(12, "vp9", True)), prepare_video=prepare)
+
+    async def exercise():
+        async with Storage(tmp_path / "test.sqlite3") as storage:
+            await storage.cache(message.chat.id, source.url, [Item("old-id", "document", 7, 7, False, 12)])
+            handler = MediaHandler(settings, TempJobs(tmp_path), downloader, compressor, storage)
+            await handler.handle(message, source, user_id=123)
+            assert not await storage.cached(message.chat.id, source.url)
+        downloader.download.assert_awaited_once()
+        message.bot.assert_awaited_once()
+        assert not prepared_path.exists()
 
     asyncio.run(exercise())
 

@@ -20,10 +20,6 @@ class Item:
     def with_delivery(self, file_id: str, kind: str) -> "Item":
         return replace(self, file_id=file_id, kind=kind, is_video=self.is_video or self.kind == "video")
 
-    def as_document(self) -> "Item":
-        return replace(self, kind="document")
-
-
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
