@@ -1,0 +1,5 @@
+aiogram>=3.13,<4
+pydantic-settings>=2.6,<3
+aiosqlite>=0.20,<1
+yt-dlp[default]
+gallery-dl

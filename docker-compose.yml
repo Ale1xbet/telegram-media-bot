@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env
+    volumes:
+      - data:/data
+      - media:/tmp/media
+      # - ./cookies:/run/cookies:ro
+volumes:
+  data:
+  media:
