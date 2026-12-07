@@ -117,7 +117,7 @@ def test_download_cooldown_applies_across_chats_and_to_premium(tmp_path, monkeyp
     clock = Mock(return_value=100.0)
     monkeypatch.setattr("handlers.media.monotonic", clock)
     settings = Settings(bot_token="123:test", premium_user_ids={1})
-    handler = MediaHandler(settings, TempJobs(tmp_path), Mock(), Mock(), Mock())
+    handler = MediaHandler(settings, TempJobs(tmp_path), Mock(), Mock(), Mock(track=AsyncMock()))
     handler.handle = AsyncMock()
 
     def request(user, chat):

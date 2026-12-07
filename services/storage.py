@@ -1,10 +1,21 @@
 import json
+import logging
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import aiosqlite
 
 from services.platforms import Source
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class UsageReport:
+    events: dict[str, tuple[int, int, int]]
+    users: tuple[int, int, int]
+    delivered_videos: tuple[int, int, int]
+    platforms: list[tuple[str, int]]
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,14 @@ CREATE TABLE IF NOT EXISTS history (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS history_chat_url ON history(chat_id, source_url, id);
+CREATE TABLE IF NOT EXISTS usage_events (
+    event TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    user_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS usage_events_type_time ON usage_events(event, created_at);
 """
 
 
@@ -93,3 +112,48 @@ class Storage:
              item.final_size, item.was_compressed, item.duration),
         ):
             pass
+
+    async def track(self, event: str, platform: str, amount: int = 1, *, user_id: int | None = None) -> None:
+        try:
+            async with self.db.execute(
+                "INSERT INTO usage_events (event, platform, amount, user_id) VALUES (?, ?, ?, ?)",
+                (event, platform, amount, user_id),
+            ):
+                pass
+        except aiosqlite.Error:
+            logger.exception("Could not save usage event type=%s", event)
+
+    async def usage_report(self) -> UsageReport:
+        # A single statement gives all sections the same SQLite snapshot and UTC time.
+        sql = """
+        WITH cutoffs AS (
+            SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours') AS day,
+                   strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days') AS week
+        )
+        SELECT 'event', event,
+               SUM(CASE WHEN created_at >= day THEN amount ELSE 0 END),
+               SUM(CASE WHEN created_at >= week THEN amount ELSE 0 END), SUM(amount)
+        FROM usage_events, cutoffs GROUP BY event
+        UNION ALL
+        SELECT 'summary', 'users',
+               COUNT(DISTINCT CASE WHEN created_at >= day THEN user_id END),
+               COUNT(DISTINCT CASE WHEN created_at >= week THEN user_id END), COUNT(DISTINCT user_id)
+        FROM usage_events, cutoffs WHERE event = 'request'
+        UNION ALL
+        SELECT 'summary', 'delivered',
+               COUNT(CASE WHEN created_at >= day THEN 1 END),
+               COUNT(CASE WHEN created_at >= week THEN 1 END), COUNT(*)
+        FROM history, cutoffs WHERE kind IN ('video', 'animation')
+        UNION ALL
+        SELECT 'platform', platform, 0, COUNT(*), 0
+        FROM usage_events, cutoffs WHERE event = 'request' AND created_at >= week GROUP BY platform
+        """
+        async with self.db.execute(sql) as cursor:
+            rows = await cursor.fetchall()
+        events = {name: (day, week, total) for group, name, day, week, total in rows if group == "event"}
+        summaries = {name: (day, week, total) for group, name, day, week, total in rows if group == "summary"}
+        platforms = sorted(
+            ((name, week) for group, name, _, week, _ in rows if group == "platform"),
+            key=lambda row: (-row[1], row[0]),
+        )
+        return UsageReport(events, summaries["users"], summaries["delivered"], platforms)
