@@ -15,6 +15,7 @@ class Item:
     final_size: int
     was_compressed: bool
     duration: float | None
+    is_video: bool = False
 
     def with_id(self, file_id: str) -> "Item":
         return replace(self, file_id=file_id)

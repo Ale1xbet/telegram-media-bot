@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     antiflood_requests: PositiveInt = 5
     antiflood_window_sec: PositiveInt = 60
     allowed_user_ids: set[int] = Field(default_factory=set)
+    admin_user_id: PositiveInt | None = None
+    caption_exempt_user_ids: set[PositiveInt] = Field(default_factory=set)
 
     @field_validator("cookies_file", mode="before")
     @classmethod

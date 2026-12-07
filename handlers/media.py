@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from html import escape
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
@@ -83,12 +84,24 @@ def size_text(size: int) -> str:
     return f"{size / 1024**2:.1f} MB"
 
 
-async def send_item(message: Message, item: Item, media: FSInputFile | str) -> str:
+async def send_item(
+    message: Message, item: Item, media: FSInputFile | str, *, show_bot_link: bool,
+) -> str:
     caption = f"Размер: {size_text(item.original_size)} → {size_text(item.final_size)}"
+    parse_mode = None
+    if show_bot_link and (item.kind == "video" or item.is_video or item.duration is not None):
+        username = (await message.bot.me()).username
+        if username:
+            caption += (
+                f'\n\nСкачано с помощью <a href="https://t.me/{escape(username)}">'
+                'Топового Бота Для Скачивания Видео</a>'
+            )
+            parse_mode = "HTML"
     arguments = {
         "chat_id": message.chat.id,
         "message_thread_id": message.message_thread_id if message.is_topic_message else None,
         "caption": caption,
+        "parse_mode": parse_mode,
     }
     if item.kind == "video":
         method = SendVideo(video=media, supports_streaming=item.was_compressed, **arguments)
@@ -172,9 +185,10 @@ class MediaHandler:
     async def handle(self, message: Message, source: Source, user_id: int, *, confirmed=False) -> None:
         key = (message.chat.id, source.url)
         lock = self.locks.setdefault(key, asyncio.Lock())
+        show_bot_link = user_id != self.settings.admin_user_id and user_id not in self.settings.caption_exempt_user_ids
         try:
             async with lock:
-                previously_sent = await self.resend(message, source)
+                previously_sent = await self.resend(message, source, show_bot_link=show_bot_link)
                 if previously_sent is None:
                     return
                 with self.jobs.directory() as folder:
@@ -186,7 +200,7 @@ class MediaHandler:
                                 return
                     await message.answer("Скачиваю…")
                     paths = await self.downloader.download(source, folder)
-                    await self.upload(message, source, paths, folder, previously_sent)
+                    await self.upload(message, source, paths, folder, previously_sent, show_bot_link=show_bot_link)
         except MediaError as error:
             await message.answer(str(error))
         except TelegramAPIError as error:
@@ -197,12 +211,12 @@ class MediaHandler:
             logger.error("Media job failed platform=%s error=%s", source.platform, type(error).__name__)
             await message.answer("Ошибка обработки медиа. Проверьте журнал бота.")
 
-    async def resend(self, message: Message, source: Source) -> list[Item] | None:
+    async def resend(self, message: Message, source: Source, *, show_bot_link: bool) -> list[Item] | None:
         items = await self.storage.cached(message.chat.id, source.url)
         sent = []
         for item in items:
             try:
-                file_id = await send_item(message, item, item.file_id)
+                file_id = await send_item(message, item, item.file_id, show_bot_link=show_bot_link)
             except TelegramBadRequest as error:
                 if not invalid_file_id(error):
                     raise
@@ -217,6 +231,7 @@ class MediaHandler:
     async def upload(
         self, message: Message, source: Source, paths: list[Path], folder: Path,
         previously_sent: list[Item],
+        *, show_bot_link: bool,
     ) -> None:
         items = []
         complete = True
@@ -225,7 +240,7 @@ class MediaHandler:
                 items.append(previously_sent[index])
                 continue
             try:
-                item = await self.upload_one(message, path, folder)
+                item = await self.upload_one(message, path, folder, show_bot_link=show_bot_link)
             except MediaError as error:
                 complete = False
                 await message.answer(f"Элемент {index + 1}/{len(paths)}. {error}" if len(paths) > 1 else str(error))
@@ -235,7 +250,7 @@ class MediaHandler:
         if complete and items:
             await self.storage.cache(message.chat.id, source.url, items)
 
-    async def upload_one(self, message: Message, path: Path, folder: Path) -> Item:
+    async def upload_one(self, message: Message, path: Path, folder: Path, *, show_bot_link: bool) -> Item:
         original_size = path.stat().st_size
         is_image = path.suffix.lower() in IMAGE_EXTENSIONS
         video = None if is_image else await self.compressor.probe(path)
@@ -252,15 +267,18 @@ class MediaHandler:
                 path = await self.compressor.compress(path, video, folder)
         video_compatible = video and path.suffix.lower() == ".mp4" and (was_compressed or video.codec == "h264")
         kind = "video" if video_compatible else "document"
-        item = Item("", kind, original_size, path.stat().st_size, was_compressed, video.duration if video else None)
+        item = Item(
+            "", kind, original_size, path.stat().st_size, was_compressed,
+            video.duration if video else None, is_video=video is not None,
+        )
         try:
             try:
-                file_id = await send_item(message, item, FSInputFile(path))
+                file_id = await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
             except TelegramBadRequest as error:
                 if kind != "video" or "video" not in str(error).lower():
                     raise
                 item = item.as_document()
-                file_id = await send_item(message, item, FSInputFile(path))
+                file_id = await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
             return item.with_id(file_id)
         finally:
             if was_compressed:
