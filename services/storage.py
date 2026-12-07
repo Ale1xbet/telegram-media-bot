@@ -17,8 +17,8 @@ class Item:
     duration: float | None
     is_video: bool = False
 
-    def with_id(self, file_id: str) -> "Item":
-        return replace(self, file_id=file_id)
+    def with_delivery(self, file_id: str, kind: str) -> "Item":
+        return replace(self, file_id=file_id, kind=kind, is_video=self.is_video or self.kind == "video")
 
     def as_document(self) -> "Item":
         return replace(self, kind="document")

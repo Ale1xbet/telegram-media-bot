@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 from aiogram import BaseMiddleware, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.methods import SendDocument, SendVideo
+from aiogram.methods import SendAnimation, SendDocument, SendVideo
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import Settings
@@ -86,10 +86,10 @@ def size_text(size: int) -> str:
 
 async def send_item(
     message: Message, item: Item, media: FSInputFile | str, *, show_bot_link: bool,
-) -> str:
+) -> Item:
     caption = f"Размер: {size_text(item.original_size)} → {size_text(item.final_size)}"
     parse_mode = None
-    if show_bot_link and (item.kind == "video" or item.is_video or item.duration is not None):
+    if show_bot_link and (item.kind in {"video", "animation"} or item.is_video or item.duration is not None):
         username = (await message.bot.me()).username
         if username:
             caption += (
@@ -105,11 +105,18 @@ async def send_item(
     }
     if item.kind == "video":
         method = SendVideo(video=media, supports_streaming=item.was_compressed, **arguments)
-        sent = await message.bot(method, request_timeout=60)
-        return sent.video.file_id
-    method = SendDocument(document=media, **arguments)
+    elif item.kind == "animation":
+        method = SendAnimation(animation=media, **arguments)
+    else:
+        method = SendDocument(document=media, **arguments)
     sent = await message.bot(method, request_timeout=60)
-    return sent.document.file_id
+    # Telegram can populate document alongside animation for compatibility.
+    for kind in ("video", "animation", "document"):
+        attachment = getattr(sent, kind)
+        if attachment:
+            return item.with_delivery(attachment.file_id, kind)
+    logger.warning("Telegram sent message %s without a cacheable attachment", sent.message_id)
+    return item.with_delivery("", item.kind)
 
 
 def invalid_file_id(error: TelegramBadRequest) -> bool:
@@ -207,8 +214,8 @@ class MediaHandler:
             logger.warning("Telegram request failed method=%s error=%s", type(error.method).__name__, type(error).__name__)
             with suppress(TelegramAPIError):
                 await message.answer("Telegram не принял сообщение или файл. Попробуйте позже.")
-        except Exception as error:
-            logger.error("Media job failed platform=%s error=%s", source.platform, type(error).__name__)
+        except Exception:
+            logger.exception("Media job failed platform=%s", source.platform)
             await message.answer("Ошибка обработки медиа. Проверьте журнал бота.")
 
     async def resend(self, message: Message, source: Source, *, show_bot_link: bool) -> list[Item] | None:
@@ -216,16 +223,18 @@ class MediaHandler:
         sent = []
         for item in items:
             try:
-                file_id = await send_item(message, item, item.file_id, show_bot_link=show_bot_link)
+                updated = await send_item(message, item, item.file_id, show_bot_link=show_bot_link)
             except TelegramBadRequest as error:
                 if not invalid_file_id(error):
                     raise
                 await self.storage.invalidate(message.chat.id, source.url)
                 # Re-download the post to refresh all file IDs while skipping already sent items.
                 return sent
-            updated = item.with_id(file_id)
-            await self.storage.record(message.chat.id, source, updated)
-            sent.append(updated)
+            if updated.file_id:
+                await self.storage.record(message.chat.id, source, updated)
+            sent.append(updated if updated.file_id else item)
+        if sent and sent != items:
+            await self.storage.cache(message.chat.id, source.url, sent)
         return None if items else []
 
     async def upload(
@@ -245,8 +254,11 @@ class MediaHandler:
                 complete = False
                 await message.answer(f"Элемент {index + 1}/{len(paths)}. {error}" if len(paths) > 1 else str(error))
                 continue
-            await self.storage.record(message.chat.id, source, item)
-            items.append(item)
+            if item.file_id:
+                await self.storage.record(message.chat.id, source, item)
+                items.append(item)
+            else:
+                complete = False
         if complete and items:
             await self.storage.cache(message.chat.id, source.url, items)
 
@@ -273,13 +285,12 @@ class MediaHandler:
         )
         try:
             try:
-                file_id = await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
+                return await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
             except TelegramBadRequest as error:
                 if kind != "video" or "video" not in str(error).lower():
                     raise
                 item = item.as_document()
-                file_id = await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
-            return item.with_id(file_id)
+                return await send_item(message, item, FSInputFile(path), show_bot_link=show_bot_link)
         finally:
             if was_compressed:
                 path.unlink(missing_ok=True)
