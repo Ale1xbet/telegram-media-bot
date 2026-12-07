@@ -12,6 +12,7 @@ from services.platforms import Source
 from services.process import ProcessError, run
 
 logger = logging.getLogger(__name__)
+VIDEO_ONLY_PLATFORMS = {"youtube", "tiktok"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".gif", ".bmp", ".tiff"}
 VIDEO_EXTENSIONS = {
     ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".ts", ".flv", ".mpeg",
@@ -55,7 +56,7 @@ class Downloader:
         self.child_env["PYTHONUTF8"] = "1"
 
     def cookies(self, source: Source, folder: Path) -> list[str]:
-        if not self.settings.cookies_file or source.platform not in {"instagram", "youtube"}:
+        if not self.settings.cookies_file or source.platform not in {"instagram", *VIDEO_ONLY_PLATFORMS}:
             return []
         target = folder / "session.cookies"
         if not target.exists():
@@ -68,11 +69,14 @@ class Downloader:
     def ytdlp(self, source: Source, folder: Path) -> list[str]:
         command = [
             sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-cache-dir",
-            "--use-extractors", "default,-generic", "--socket-timeout", "25", "--no-progress",
+            "--use-extractors", r"tiktok,vm\.tiktok" if source.platform == "tiktok" else "default,-generic",
+            "--socket-timeout", "25", "--no-progress",
             *self.cookies(source, folder),
         ]
         if source.platform == "youtube":
             command += ["--no-playlist", "-f", "bv*+ba/best", "--merge-output-format", "mp4"]
+        if source.platform == "tiktok":
+            command += ["--no-playlist"]
         return command
 
     async def preflight(self, source: Source, folder: Path) -> float | None:
@@ -85,7 +89,7 @@ class Downloader:
                 data = await run(command, cwd=folder, timeout=60, env=self.child_env)
                 return longest_duration(json.loads(data))
             except ProcessError as error:
-                if source.platform == "youtube":
+                if source.platform in VIDEO_ONLY_PLATFORMS:
                     raise download_error(error) from error
                 logger.info("yt-dlp metadata unavailable platform=%s", source.platform)
             except (TimeoutError, ValueError):
@@ -98,7 +102,7 @@ class Downloader:
         async with self.slots:
             try:
                 async with asyncio.timeout(self.settings.download_timeout_sec):
-                    if source.platform == "youtube":
+                    if source.platform in VIDEO_ONLY_PLATFORMS:
                         return await self.download_video(source, folder, media)
                     try:
                         return await self.download_gallery(source, folder, media)

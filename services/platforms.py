@@ -29,6 +29,12 @@ def detect(text: str) -> Source | None:
         return None
     host = parts.hostname
     path = parts.path.rstrip("/")
+    if host in {"tiktok.com", "www.tiktok.com", "m.tiktok.com"} and re.fullmatch(
+        r"/(?:@[\w.-]+/video/[0-9]+|t/[A-Za-z0-9_]+)", path,
+    ):
+        return Source(urlunsplit(("https", "www.tiktok.com", path, parts.query, "")), "tiktok")
+    if host in {"vm.tiktok.com", "vt.tiktok.com"} and re.fullmatch(r"/[A-Za-z0-9_]+", path):
+        return Source(urlunsplit(("https", host, path, parts.query, "")), "tiktok")
     for platform, (domains, pattern) in SITES.items():
         domain = next((
             candidate for candidate in domains

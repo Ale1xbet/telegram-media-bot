@@ -1,6 +1,6 @@
 # Telegram-бот для архивирования медиа
 
-Бот принимает ссылки на посты Instagram, X/Twitter, пины Pinterest и видео YouTube. Отправляет готовый MP4 с H.264 как видео, а изображения и остальные форматы как документы. Для YouTube используется yt-dlp с `bv*+ba/best`. FFmpeg объединяет дорожки и при необходимости перепаковывает их в MP4 перед проверкой размера. Для каруселей, фотографий и видео в остальных публикациях используется gallery-dl с резервной загрузкой видео через yt-dlp. [Telegram Bot API](https://core.telegram.org/bots/api) · [gallery-dl](https://github.com/mikf/gallery-dl)
+Бот принимает ссылки на посты Instagram, X/Twitter, пины Pinterest и видео YouTube и TikTok. Для TikTok поддерживаются отдельные видео и короткие ссылки. Отправляет готовый MP4 с H.264 как видео, а изображения и остальные форматы как документы. YouTube и TikTok загружаются через yt-dlp. Для YouTube используется `bv*+ba/best`, а FFmpeg объединяет дорожки и при необходимости перепаковывает их в MP4 перед проверкой размера. Для каруселей, фотографий и видео в остальных публикациях используется gallery-dl с резервной загрузкой видео через yt-dlp. [Telegram Bot API](https://core.telegram.org/bots/api) · [gallery-dl](https://github.com/mikf/gallery-dl)
 
 ## Запуск на VPS
 
@@ -15,7 +15,7 @@ docker compose logs -f --tail=100 bot
 
 Журнал также пишется в `/data/bot.log` с ротацией. После изменения `.env` выполните `docker compose up -d` из каталога проекта. Для слабого VPS задайте `X264_PRESET=veryfast` и оставьте `MAX_CONCURRENT_ENCODES=1`. По умолчанию используется `medium`. Отправка через публичный API имеет таймаут 60 секунд.
 
-При необходимости сохраните cookies YouTube или Instagram в Netscape-формате как `cookies/session.txt`. Раскомментируйте подключение `./cookies` в Compose, установите `COOKIES_FILE=/run/cookies/session.txt` и обеспечьте чтение файла пользователем контейнера с UID 10001. Загрузчики получают отдельную копию файла на каждую задачу.
+При необходимости сохраните cookies YouTube, Instagram или TikTok в Netscape-формате как `cookies/session.txt`. Раскомментируйте подключение `./cookies` в Compose, установите `COOKIES_FILE=/run/cookies/session.txt` и обеспечьте чтение файла пользователем контейнера с UID 10001. Загрузчики получают отдельную копию файла на каждую задачу.
 
 К подписи видео бот добавляет ссылку на свой Telegram-профиль. Укажите в `.env` числовой Telegram ID владельца как `ADMIN_USER_ID=123456789`, а дополнительные исключения как `CAPTION_EXEMPT_USER_IDS=[234567890,345678901]`. В групповом чате подпись определяется по автору запроса. Для открытого доступа оставьте `ALLOWED_USER_IDS=[]`.
 

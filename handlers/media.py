@@ -136,7 +136,7 @@ class MediaHandler:
         self.router.callback_query.register(self.confirm, F.data.regexp(r"^media:(yes|no):[0-9a-f]{32}$"))
 
     async def start(self, message: Message) -> None:
-        await message.answer("Пришлите HTTPS-ссылку на публикацию в Instagram, X, Pinterest или YouTube.")
+        await message.answer("Пришлите HTTPS-ссылку на публикацию в Instagram, X, Pinterest, YouTube или TikTok.")
 
     async def receive(self, message: Message) -> None:
         source = detect(message.text)
