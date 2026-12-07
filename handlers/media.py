@@ -1,31 +1,33 @@
 import asyncio
 import logging
 from contextlib import suppress
-from dataclasses import dataclass
 from html import escape
 from math import ceil
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from aiogram import BaseMiddleware, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge
 from aiogram.filters import Command, CommandStart
 from aiogram.methods import SendAnimation, SendDocument, SendVideo
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import FSInputFile, Message
 
 from config import Settings
 from handlers.admin import AdminPanel
 from services.cleanup import TempJobs
-from services.compress import Compressor, PREFLIGHT_KBPS, estimated_bytes
-from services.download import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, VIDEO_ONLY_PLATFORMS, Downloader, MediaError
+from services.compress import Compressor
+from services.download import (
+    IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, VIDEO_ONLY_PLATFORMS, Downloader, DownloadLimitExceeded, MediaError,
+    MediaTooLarge,
+)
 from services.platforms import Source, detect
 from services.storage import Item, Storage
 
 logger = logging.getLogger(__name__)
-CONFIRM_TTL = 15 * 60
 DOWNLOAD_COOLDOWN = 60
+TOO_LARGE_REPLY = "Ваше видео слишком большое, мы не можем его отправить."
+UNSUPPORTED_REPLY = "Источник не поддерживается."
 
 
 class TaskMiddleware(BaseMiddleware):
@@ -50,16 +52,6 @@ class TaskMiddleware(BaseMiddleware):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-
-
-@dataclass(frozen=True)
-class Confirmation:
-    source: Source
-    chat_id: int
-    message_id: int
-    user_id: int
-    expires: float
-    request_deadline: float | None
 
 
 async def send_item(
@@ -116,7 +108,6 @@ class MediaHandler:
         self.downloader = downloader
         self.compressor = compressor
         self.storage = storage
-        self.pending: dict[str, Confirmation] = {}
         self.cooldowns: dict[int, float] = {}
         self.next_cooldown_prune = 0.0
         self.locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
@@ -124,7 +115,6 @@ class MediaHandler:
         self.router.message.register(self.start, CommandStart())
         self.router.message.register(AdminPanel(settings, storage, jobs).show, Command("admin"))
         self.router.message.register(self.receive, F.text)
-        self.router.callback_query.register(self.confirm, F.data.regexp(r"^media:(yes|no):[0-9a-f]{32}$"))
 
     async def start(self, message: Message) -> None:
         await message.answer("Пришлите HTTPS-ссылку на публикацию в Instagram, X, Pinterest, YouTube или TikTok.")
@@ -132,7 +122,7 @@ class MediaHandler:
     async def receive(self, message: Message) -> None:
         source = detect(message.text)
         if source is None:
-            await self.start(message)
+            await message.answer(UNSUPPORTED_REPLY)
             return
         user_id = message.from_user.id
         wait = self.claim_download(user_id)
@@ -143,68 +133,23 @@ class MediaHandler:
             return
         await self.handle(message, source, user_id)
 
-    def claim_download(self, user_id: int, *, confirmed_deadline: float | None = None) -> int:
+    def claim_download(self, user_id: int) -> int:
         now = monotonic()
         if now >= self.next_cooldown_prune:
             self.cooldowns = {user: deadline for user, deadline in self.cooldowns.items() if deadline > now}
             self.next_cooldown_prune = now + DOWNLOAD_COOLDOWN
         deadline = self.cooldowns.get(user_id, 0)
-        if deadline > now and deadline != confirmed_deadline:
+        if deadline > now:
             return ceil(deadline - now)
         self.cooldowns[user_id] = now + DOWNLOAD_COOLDOWN
         return 0
 
-    async def confirm(self, callback: CallbackQuery) -> None:
-        _, action, token = callback.data.split(":", 2)
-        pending = self.pending.get(token)
-        message = callback.message
-        if (
-            not pending or pending.expires <= monotonic() or not isinstance(message, Message)
-            or (pending.chat_id, pending.message_id) != (message.chat.id, message.message_id)
-        ):
-            await callback.answer("Запрос истёк. Пришлите ссылку ещё раз.")
-            return
-        if pending.user_id != callback.from_user.id:
-            await callback.answer("Подтвердить может только автор запроса.", show_alert=True)
-            return
-        if action == "yes":
-            wait = self.claim_download(pending.user_id, confirmed_deadline=pending.request_deadline)
-            if wait:
-                await callback.answer(f"Следующее скачивание доступно через {wait} сек.", show_alert=True)
-                return
-        del self.pending[token]
-        await callback.answer()
-        with suppress(TelegramAPIError):
-            await message.edit_reply_markup(reply_markup=None)
-        if action == "yes":
-            await self.handle(message, pending.source, pending.user_id, confirmed=True)
-        else:
-            await message.answer("Скачивание отменено.")
-
-    async def warn(
-        self, message: Message, source: Source, user_id: int, duration: float, request_deadline: float | None,
-    ) -> None:
-        warning = f"Видео длиной {duration / 60:.1f} мин, скорее всего не влезет даже после сжатия."
-        if self.settings.auto_proceed:
-            await message.answer(f"{warning} Попробую скачать.")
-            return
-        now = monotonic()
-        self.pending = {token: item for token, item in self.pending.items() if item.expires > now}
-        token = uuid4().hex
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Попробовать", callback_data=f"media:yes:{token}"),
-            InlineKeyboardButton(text="Отмена", callback_data=f"media:no:{token}"),
-        ]])
-        prompt = await message.answer(f"{warning} Всё равно скачать?", reply_markup=keyboard)
-        self.pending[token] = Confirmation(
-            source, prompt.chat.id, prompt.message_id, user_id, now + CONFIRM_TTL, request_deadline,
-        )
-
-    async def handle(self, message: Message, source: Source, user_id: int, *, confirmed=False) -> None:
+    async def handle(self, message: Message, source: Source, user_id: int) -> None:
         key = (message.chat.id, source.url)
         lock = self.locks.setdefault(key, asyncio.Lock())
         show_bot_link = not self.settings.has_premium(user_id)
-        request_deadline = self.cooldowns.get(user_id)
+        progress = None
+        stage = "download"
         try:
             async with lock:
                 previously_sent = await self.resend(message, source, show_bot_link=show_bot_link)
@@ -212,24 +157,23 @@ class MediaHandler:
                     await self.storage.track("cache_hit", source.platform)
                     return
                 with self.jobs.directory() as folder:
-                    if not confirmed and not previously_sent:
-                        duration = await self.downloader.preflight(source, folder)
-                        if duration and estimated_bytes(duration, PREFLIGHT_KBPS) > self.settings.target_bytes:
-                            await self.storage.track("preflight_large", source.platform)
-                            await self.warn(message, source, user_id, duration, request_deadline)
-                            if not self.settings.auto_proceed:
-                                return
-                    await message.answer("Скачиваю…")
+                    progress = await message.answer("Скачиваю…")
                     paths = await self.downloader.download(source, folder)
                     videos = [path for path in paths if path.suffix.lower() in VIDEO_EXTENSIONS]
                     if videos:
                         await self.storage.track("downloaded_video", source.platform, len(videos))
                     if any(path.stat().st_size > self.settings.target_bytes for path in videos):
                         await self.storage.track("oversize_job", source.platform)
+                    stage = "prepare"
                     await self.upload(message, source, paths, folder, previously_sent, show_bot_link=show_bot_link)
+        except DownloadLimitExceeded as error:
+            logger.info("Download stopped platform=%s reason=%s", source.platform, error)
+            await self.storage.track("download_limit", source.platform)
+            await message.answer(TOO_LARGE_REPLY)
         except MediaError as error:
-            await self.storage.track("download_error", source.platform)
-            await message.answer(str(error))
+            logger.info("Media failed platform=%s stage=%s reason=%s", source.platform, stage, error)
+            await self.storage.track(f"{stage}_error", source.platform)
+            await message.answer(TOO_LARGE_REPLY if isinstance(error, MediaTooLarge) else UNSUPPORTED_REPLY)
         except TelegramAPIError as error:
             logger.warning("Telegram request failed method=%s error=%s", type(error.method).__name__, type(error).__name__)
             is_media_send = isinstance(error.method, (SendVideo, SendAnimation, SendDocument))
@@ -242,14 +186,17 @@ class MediaHandler:
             if is_media_send and too_large:
                 await self.storage.track("telegram_size_error", source.platform)
             with suppress(TelegramAPIError):
-                await message.answer(
-                    "Telegram отклонил файл из-за размера. Попробуйте более короткое видео."
-                    if is_media_send and too_large else "Telegram не принял сообщение или файл. Попробуйте позже."
-                )
+                await message.answer(TOO_LARGE_REPLY if is_media_send and too_large else UNSUPPORTED_REPLY)
         except Exception:
             logger.exception("Media job failed platform=%s", source.platform)
             await self.storage.track("internal_error", source.platform)
-            await message.answer("Ошибка обработки медиа. Проверьте журнал бота.")
+            await message.answer(UNSUPPORTED_REPLY)
+        finally:
+            if progress is not None:
+                try:
+                    await progress.delete()
+                except TelegramAPIError:
+                    logger.warning("Could not remove temporary download message")
 
     async def resend(self, message: Message, source: Source, *, show_bot_link: bool) -> list[Item] | None:
         items = await self.storage.cached(message.chat.id, source.url)
@@ -286,13 +233,7 @@ class MediaHandler:
             if index < len(previously_sent):
                 items.append(previously_sent[index])
                 continue
-            try:
-                item = await self.upload_one(message, path, folder, show_bot_link=show_bot_link)
-            except MediaError as error:
-                complete = False
-                await self.storage.track("prepare_error", source.platform)
-                await message.answer(f"Элемент {index + 1}/{len(paths)}. {error}" if len(paths) > 1 else str(error))
-                continue
+            item = await self.upload_one(message, path, folder, show_bot_link=show_bot_link)
             if item.file_id:
                 await self.storage.record(message.chat.id, source, item)
                 items.append(item)
@@ -307,9 +248,6 @@ class MediaHandler:
         is_image = path.suffix.lower() in IMAGE_EXTENSIONS
         video = None if is_image else await self.compressor.probe(path)
         oversized = original_size > self.settings.target_bytes
-        if oversized:
-            label = "изображение" if is_image else "видео"
-            await message.answer(f"Сжимаю {label}… Это может занять несколько минут.")
         was_compressed = False
         if video is not None:
             path, was_compressed = await self.compressor.prepare_video(path, video, folder)
@@ -320,7 +258,7 @@ class MediaHandler:
         try:
             final_size = path.stat().st_size
             if final_size > self.settings.target_bytes:
-                raise MediaError("Подготовленный файл превышает лимит Telegram. Попробуйте более короткое видео.")
+                raise MediaTooLarge("Подготовленный файл превышает лимит Telegram.")
             item = Item(
                 "", kind, original_size, final_size, was_compressed,
                 video.duration if video else None, is_video=video is not None,

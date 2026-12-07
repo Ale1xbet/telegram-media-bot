@@ -31,7 +31,7 @@ class AdminPanel:
                 ("Остановлены кулдауном", "cooldown"),
                 ("Видео загружено с платформ", "downloaded_video"),
                 ("Загрузки с видео выше лимита", "oversize_job"),
-                ("Предупреждения до скачивания", "preflight_large"),
+                ("Прерваны по лимиту загрузки", "download_limit"),
                 ("Ошибки получения медиа", "download_error"),
                 ("Ошибки подготовки файлов", "prepare_error"),
                 ("Ошибки отправки в Telegram", "send_error"),

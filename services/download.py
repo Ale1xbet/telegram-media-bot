@@ -1,9 +1,8 @@
 import asyncio
-import json
 import logging
-import math
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -21,7 +20,15 @@ VIDEO_EXTENSIONS = {
 
 
 class MediaError(Exception):
-    """An error with a message suitable for chat."""
+    """A failure while retrieving or preparing media."""
+
+
+class MediaTooLarge(MediaError):
+    """The media exceeds the download or delivery limit."""
+
+
+class DownloadLimitExceeded(MediaTooLarge):
+    """The downloader reached its byte budget."""
 
 
 def download_error(error: Exception) -> MediaError:
@@ -37,15 +44,6 @@ def download_error(error: Exception) -> MediaError:
     if "429" in message or "rate limit" in message:
         return MediaError("Платформа временно ограничила число запросов. Попробуйте позже.")
     return MediaError("Не удалось скачать медиа. Проверьте ссылку и доступность публикации.")
-
-
-def longest_duration(info: dict) -> float | None:
-    durations = [item for entry in info.get("entries") or [] if entry
-                 if (item := longest_duration(entry)) is not None]
-    duration = info.get("duration")
-    if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
-        durations.append(duration)
-    return max(durations, default=None)
 
 
 class Downloader:
@@ -70,7 +68,8 @@ class Downloader:
         command = [
             sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-cache-dir",
             "--use-extractors", r"tiktok,vm\.tiktok" if source.platform == "tiktok" else "default,-generic",
-            "--socket-timeout", "25", "--no-progress",
+            "--socket-timeout", "25", "--no-progress", "--no-quiet",
+            "--max-filesize", str(self.settings.max_download_bytes),
             *self.cookies(source, folder),
         ]
         if source.platform == "youtube":
@@ -78,23 +77,6 @@ class Downloader:
         if source.platform == "tiktok":
             command += ["--no-playlist"]
         return command
-
-    async def preflight(self, source: Source, folder: Path) -> float | None:
-        # --simulate calls extract_info in metadata-only mode.
-        command = self.ytdlp(source, folder) + [
-            "--simulate", "--dump-single-json", "--", source.url,
-        ]
-        async with self.slots:
-            try:
-                data = await run(command, cwd=folder, timeout=60, env=self.child_env)
-                return longest_duration(json.loads(data))
-            except ProcessError as error:
-                if source.platform in VIDEO_ONLY_PLATFORMS:
-                    raise download_error(error) from error
-                logger.info("yt-dlp metadata unavailable platform=%s", source.platform)
-            except (TimeoutError, ValueError):
-                logger.info("Metadata request failed platform=%s", source.platform)
-        return None
 
     async def download(self, source: Source, folder: Path) -> list[Path]:
         media = folder / "input"
@@ -125,11 +107,8 @@ class Downloader:
     async def download_video(self, source: Source, folder: Path, media: Path) -> list[Path]:
         command = self.ytdlp(source, folder) + [
             "--restrict-filenames", "-o", "video-%(autonumber)06d-%(id)s.%(ext)s",
-            "--print", "after_move:filepath",
+            "--print", "after_move:BOT_FILE:%(filepath)s",
         ]
-        if source.platform == "youtube":
-            # Also remux single-file downloads. This copies streams without encoding.
-            command += ["--remux-video", "mp4"]
         command += ["--", source.url]
         return await self.collect(command, media)
 
@@ -143,17 +122,48 @@ class Downloader:
         return await self.collect(command, media)
 
     async def collect(self, command: list[str], folder: Path) -> list[Path]:
-        output = await run(
-            command, cwd=folder, timeout=self.settings.download_timeout_sec, env=self.child_env,
-        )
         result = []
-        for line in output.splitlines():
-            path = (folder / line.strip()).resolve()
+
+        def on_line(line: str) -> None:
+            if line.startswith("[download]") and "larger than max-filesize" in line:
+                raise DownloadLimitExceeded("Remote file exceeds the download limit")
+            name = Path(line.removeprefix("BOT_FILE:"))
+            if not line.startswith("BOT_FILE:") and not name.is_absolute():
+                return
+            path = (folder / name).resolve()
             if (
                 path.parent == folder and path.is_file() and path.stat().st_size
                 and path.suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
             ):
                 result.append(path)
+
+        task = asyncio.create_task(run(
+            command, cwd=folder, timeout=self.settings.download_timeout_sec,
+            env=self.child_env, on_line=on_line,
+        ))
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.2)
+                self.check_download_size(folder)
+            task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if not result:
             raise ProcessError("No media files")
         return list(dict.fromkeys(result))
+
+    def check_download_size(self, folder: Path) -> None:
+        total = 0
+        for path in folder.iterdir():
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                if total > self.settings.max_download_bytes:
+                    raise DownloadLimitExceeded(
+                        f"Download workspace exceeded {self.settings.max_download_bytes} bytes",
+                    )

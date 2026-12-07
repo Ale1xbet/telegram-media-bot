@@ -35,13 +35,14 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
     message.bot = AsyncMock(return_value=sent)
     message.bot.me = AsyncMock(return_value=Mock(username="ExampleBot"))
     message.answer = AsyncMock()
+    message.answer.return_value.delete = AsyncMock()
 
     async def download(_source, folder):
         path = folder / "test.mp4"
         path.write_bytes(b"fixture")
         return [path]
 
-    downloader = Mock(preflight=AsyncMock(return_value=12), download=AsyncMock(side_effect=download))
+    downloader = Mock(download=AsyncMock(side_effect=download))
     async def prepare(path, _video, _workspace):
         return path, False
 
@@ -58,6 +59,7 @@ def test_tiktok_delivery_uses_actual_telegram_attachment(tmp_path, attachment, r
             assert cached.is_video
         downloader.download.assert_awaited_once()
         message.answer.assert_awaited_once_with("Скачиваю…")
+        message.answer.return_value.delete.assert_awaited_once()
         first, second = [call.args[0] for call in message.bot.await_args_list]
         assert isinstance(first, SendVideo)
         assert first.supports_streaming
@@ -84,6 +86,7 @@ def test_youtube_refreshes_document_cache_and_never_falls_back_to_document(tmp_p
     message.chat.id = 123
     message.is_topic_message = False
     message.answer = AsyncMock()
+    message.answer.return_value.delete = AsyncMock()
 
     async def prepare(path, video, folder):
         assert path == source_path and video.codec == "vp9"
@@ -97,7 +100,7 @@ def test_youtube_refreshes_document_cache_and_never_falls_back_to_document(tmp_p
 
     message.bot = AsyncMock(side_effect=reject_video)
     message.bot.me = AsyncMock(return_value=Mock(username="ExampleBot"))
-    downloader = Mock(preflight=AsyncMock(return_value=12), download=AsyncMock(return_value=[source_path]))
+    downloader = Mock(download=AsyncMock(return_value=[source_path]))
     compressor = Mock(probe=AsyncMock(return_value=Video(12, "vp9", True)), prepare_video=prepare)
 
     async def exercise():
@@ -108,6 +111,7 @@ def test_youtube_refreshes_document_cache_and_never_falls_back_to_document(tmp_p
             assert not await storage.cached(message.chat.id, source.url)
         downloader.download.assert_awaited_once()
         message.bot.assert_awaited_once()
+        message.answer.return_value.delete.assert_awaited_once()
         assert not prepared_path.exists()
 
     asyncio.run(exercise())
@@ -144,15 +148,3 @@ def test_download_cooldown_applies_across_chats_and_to_premium(tmp_path, monkeyp
         assert handler.handle.await_count == 4
 
     asyncio.run(exercise())
-
-
-def test_confirmation_reuses_its_request_but_respects_newer_downloads(tmp_path, monkeypatch):
-    clock = Mock(return_value=100.0)
-    monkeypatch.setattr("handlers.media.monotonic", clock)
-    handler = MediaHandler(Settings(bot_token="123:test"), TempJobs(tmp_path), Mock(), Mock(), Mock())
-    assert handler.claim_download(1) == 0
-    initial_deadline = handler.cooldowns[1]
-    clock.return_value = 160.0
-    assert handler.claim_download(1) == 0
-    assert handler.claim_download(1, confirmed_deadline=initial_deadline) == 60
-    assert handler.claim_download(1, confirmed_deadline=handler.cooldowns[1]) == 0

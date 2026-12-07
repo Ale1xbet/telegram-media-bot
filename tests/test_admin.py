@@ -5,7 +5,7 @@ from aiogram.exceptions import TelegramEntityTooLarge
 
 from config import Settings
 from handlers.admin import AdminPanel
-from handlers.media import MediaHandler
+from handlers.media import MediaHandler, TOO_LARGE_REPLY
 from services.cleanup import TempJobs
 from services.compress import Video
 from services.platforms import detect
@@ -70,6 +70,7 @@ def test_telegram_size_refusal_records_event_and_removes_all_job_files(tmp_path)
     message.chat.id = 123
     message.is_topic_message = False
     message.answer = AsyncMock()
+    message.answer.return_value.delete = AsyncMock()
 
     async def download(_source, folder):
         source_file = folder / "input.mp4"
@@ -87,7 +88,7 @@ def test_telegram_size_refusal_records_event_and_removes_all_job_files(tmp_path)
 
     message.bot = AsyncMock(side_effect=fail_send)
     message.bot.me = AsyncMock(return_value=Mock(username="ExampleBot"))
-    downloader = Mock(preflight=AsyncMock(return_value=12), download=AsyncMock(side_effect=download))
+    downloader = Mock(download=AsyncMock(side_effect=download))
     compressor = Mock(probe=AsyncMock(return_value=Video(12, "h264", True)), prepare_video=prepare)
 
     async def exercise():
@@ -100,6 +101,7 @@ def test_telegram_size_refusal_records_event_and_removes_all_job_files(tmp_path)
                 assert report.events[event] == (1, 1, 1)
         assert not list(jobs.root.iterdir())
         assert not jobs.active
-        assert message.answer.await_args.args[0].startswith("Telegram отклонил файл из-за размера.")
+        assert message.answer.await_args.args[0] == TOO_LARGE_REPLY
+        message.answer.return_value.delete.assert_awaited_once()
 
     asyncio.run(exercise())

@@ -23,8 +23,8 @@ class Settings(BaseSettings):
         "medium", "slow", "slower", "veryslow", "placebo",
     ] = "medium"
     target_size_mb: int = Field(default=45, ge=1, le=45)
+    max_download_size_mb: PositiveInt = 100
     cookies_file: Path | None = None
-    auto_proceed: bool = False
     premium_user_ids: set[PositiveInt] = Field(default_factory=set)
     # Existing deployments can migrate these IDs to PREMIUM_USER_IDS at their next update.
     allowed_user_ids: set[PositiveInt] = Field(default_factory=set)
@@ -52,3 +52,7 @@ class Settings(BaseSettings):
     @property
     def target_bytes(self) -> int:
         return self.target_size_mb * 1024**2
+
+    @property
+    def max_download_bytes(self) -> int:
+        return self.max_download_size_mb * 1024**2

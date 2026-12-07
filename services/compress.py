@@ -8,14 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from config import Settings
-from services.download import MediaError
+from services.download import MediaError, MediaTooLarge
 from services.process import ProcessError, run
 
 logger = logging.getLogger(__name__)
 HEIGHTS = (1080, 720, 480, 360)
 MIN_VIDEO_KBPS = 350
 MIN_AUDIO_KBPS = 64
-PREFLIGHT_KBPS = 400
 
 
 @dataclass(frozen=True)
@@ -170,13 +169,15 @@ class Compressor:
 
     async def compress(self, source: Path, video: Video, workspace: Path) -> Path:
         if video.codec is None or video.duration is None:
-            raise MediaError("Файл превышает лимит. Не удалось определить видеопоток или длительность.")
+            raise MediaTooLarge("Файл превышает лимит. Не удалось определить видеопоток или длительность.")
         original_size = source.stat().st_size
         duration = video.duration
         limit = self.settings.target_bytes
         plan = calculate_plan(duration, limit, has_audio=video.has_audio)
         if plan is None:
-            raise self.too_long(duration, estimated_bytes(duration, MIN_VIDEO_KBPS + (64 if video.has_audio else 0)))
+            raise self.too_long(
+                duration, estimated_bytes(duration, MIN_VIDEO_KBPS + (MIN_AUDIO_KBPS if video.has_audio else 0)),
+            )
         output = workspace / "compressed.mp4"
         async with self.slots:
             try:
@@ -212,7 +213,7 @@ class Compressor:
 
     async def compress_image(self, source: Path, workspace: Path) -> Path:
         if source.suffix.lower() == ".gif":
-            raise MediaError("Анимированное изображение превышает лимит Telegram.")
+            raise MediaTooLarge("Анимированное изображение превышает лимит Telegram.")
         output = workspace / "compressed.jpg"
         async with self.slots:
             try:
@@ -233,7 +234,7 @@ class Compressor:
                         output.unlink()
             except (ProcessError, TimeoutError) as error:
                 raise MediaError("FFmpeg не смог сжать изображение.") from error
-        raise MediaError("Изображение превышает заданный лимит после сжатия.")
+        raise MediaTooLarge("Изображение превышает заданный лимит после сжатия.")
 
     async def encode(self, source: Path, output: Path, plan: Plan, duration: float) -> None:
         for pass_number in (1, 2):
@@ -252,8 +253,8 @@ class Compressor:
             await run(command, cwd=source.parent, timeout=self.settings.encode_timeout_sec, on_line=on_line)
 
     @staticmethod
-    def too_long(duration: float, expected_bytes: float) -> MediaError:
-        return MediaError(
+    def too_long(duration: float, expected_bytes: float) -> MediaTooLarge:
+        return MediaTooLarge(
             f"Видео слишком длинное для лимита Telegram 50 MB. Длительность: {duration / 60:.1f} мин, "
             f"после сжатия ожидается ~{expected_bytes / 1024**2:.1f} MB. Попробуйте более короткий фрагмент."
         )

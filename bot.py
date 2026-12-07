@@ -33,7 +33,6 @@ async def main() -> None:
         dispatcher = Dispatcher()
         middleware = TaskMiddleware()
         handler.router.message.outer_middleware(middleware)
-        handler.router.callback_query.outer_middleware(middleware)
         dispatcher.include_router(handler.router)
         bot = Bot(settings.bot_token.get_secret_value(), session=AiohttpSession(timeout=60))
         cleanup = asyncio.create_task(jobs.run())
