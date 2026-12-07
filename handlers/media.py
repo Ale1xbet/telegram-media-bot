@@ -1,11 +1,11 @@
 import asyncio
 import logging
-import time
-from html import escape
-from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
+from html import escape
+from math import ceil
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -24,37 +24,17 @@ from services.storage import Item, Storage
 
 logger = logging.getLogger(__name__)
 CONFIRM_TTL = 15 * 60
+DOWNLOAD_COOLDOWN = 60
 
 
-class AccessMiddleware(BaseMiddleware):
-    def __init__(self, settings: Settings):
-        self.settings = settings
-        self.requests: dict[int, deque[float]] = {}
-        self.next_prune = 0.0
+class TaskMiddleware(BaseMiddleware):
+    def __init__(self):
         self.tasks: set[asyncio.Task] = set()
         self.stopping = False
 
     async def __call__(self, handler, event, data):
-        if self.stopping:
+        if self.stopping or not event.from_user:
             return
-        user = event.from_user
-        if not user or (self.settings.allowed_user_ids and user.id not in self.settings.allowed_user_ids):
-            if isinstance(event, CallbackQuery):
-                await event.answer("Доступ закрыт.", show_alert=True)
-            return
-        if isinstance(event, Message):
-            now = time.monotonic()
-            cutoff = now - self.settings.antiflood_window_sec
-            if now >= self.next_prune:
-                self.requests = {key: queue for key, queue in self.requests.items() if queue[-1] > cutoff}
-                self.next_prune = now + self.settings.antiflood_window_sec
-            queue = self.requests.setdefault(user.id, deque())
-            while queue and queue[0] <= cutoff:
-                queue.popleft()
-            if len(queue) >= self.settings.antiflood_requests:
-                await event.answer("Слишком много запросов. Попробуйте через минуту.")
-                return
-            queue.append(now)
 
         task = asyncio.current_task()
         self.tasks.add(task)
@@ -78,22 +58,19 @@ class Confirmation:
     message_id: int
     user_id: int
     expires: float
-
-
-def size_text(size: int) -> str:
-    return f"{size / 1024**2:.1f} MB"
+    request_deadline: float | None
 
 
 async def send_item(
     message: Message, item: Item, media: FSInputFile | str, *, show_bot_link: bool,
 ) -> Item:
-    caption = f"Размер: {size_text(item.original_size)} → {size_text(item.final_size)}"
+    caption = None
     parse_mode = None
     if show_bot_link and (item.kind in {"video", "animation"} or item.is_video or item.duration is not None):
         username = (await message.bot.me()).username
         if username:
-            caption += (
-                f'\n\nСкачано с помощью <a href="https://t.me/{escape(username)}">'
+            caption = (
+                f'Скачано с помощью <a href="https://t.me/{escape(username)}">'
                 'Топового Бота Для Скачивания Видео</a>'
             )
             parse_mode = "HTML"
@@ -136,6 +113,8 @@ class MediaHandler:
         self.compressor = compressor
         self.storage = storage
         self.pending: dict[str, Confirmation] = {}
+        self.cooldowns: dict[int, float] = {}
+        self.next_cooldown_prune = 0.0
         self.locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
         self.router = Router()
         self.router.message.register(self.start, CommandStart())
@@ -150,14 +129,30 @@ class MediaHandler:
         if source is None:
             await self.start(message)
             return
-        await self.handle(message, source, message.from_user.id)
+        user_id = message.from_user.id
+        wait = self.claim_download(user_id)
+        if wait:
+            await message.answer(f"Следующее скачивание доступно через {wait} сек.")
+            return
+        await self.handle(message, source, user_id)
+
+    def claim_download(self, user_id: int, *, confirmed_deadline: float | None = None) -> int:
+        now = monotonic()
+        if now >= self.next_cooldown_prune:
+            self.cooldowns = {user: deadline for user, deadline in self.cooldowns.items() if deadline > now}
+            self.next_cooldown_prune = now + DOWNLOAD_COOLDOWN
+        deadline = self.cooldowns.get(user_id, 0)
+        if deadline > now and deadline != confirmed_deadline:
+            return ceil(deadline - now)
+        self.cooldowns[user_id] = now + DOWNLOAD_COOLDOWN
+        return 0
 
     async def confirm(self, callback: CallbackQuery) -> None:
         _, action, token = callback.data.split(":", 2)
         pending = self.pending.get(token)
         message = callback.message
         if (
-            not pending or pending.expires <= time.monotonic() or not isinstance(message, Message)
+            not pending or pending.expires <= monotonic() or not isinstance(message, Message)
             or (pending.chat_id, pending.message_id) != (message.chat.id, message.message_id)
         ):
             await callback.answer("Запрос истёк. Пришлите ссылку ещё раз.")
@@ -165,6 +160,11 @@ class MediaHandler:
         if pending.user_id != callback.from_user.id:
             await callback.answer("Подтвердить может только автор запроса.", show_alert=True)
             return
+        if action == "yes":
+            wait = self.claim_download(pending.user_id, confirmed_deadline=pending.request_deadline)
+            if wait:
+                await callback.answer(f"Следующее скачивание доступно через {wait} сек.", show_alert=True)
+                return
         del self.pending[token]
         await callback.answer()
         with suppress(TelegramAPIError):
@@ -174,12 +174,14 @@ class MediaHandler:
         else:
             await message.answer("Скачивание отменено.")
 
-    async def warn(self, message: Message, source: Source, user_id: int, duration: float) -> None:
+    async def warn(
+        self, message: Message, source: Source, user_id: int, duration: float, request_deadline: float | None,
+    ) -> None:
         warning = f"Видео длиной {duration / 60:.1f} мин, скорее всего не влезет даже после сжатия."
         if self.settings.auto_proceed:
             await message.answer(f"{warning} Попробую скачать.")
             return
-        now = time.monotonic()
+        now = monotonic()
         self.pending = {token: item for token, item in self.pending.items() if item.expires > now}
         token = uuid4().hex
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
@@ -187,12 +189,15 @@ class MediaHandler:
             InlineKeyboardButton(text="Отмена", callback_data=f"media:no:{token}"),
         ]])
         prompt = await message.answer(f"{warning} Всё равно скачать?", reply_markup=keyboard)
-        self.pending[token] = Confirmation(source, prompt.chat.id, prompt.message_id, user_id, now + CONFIRM_TTL)
+        self.pending[token] = Confirmation(
+            source, prompt.chat.id, prompt.message_id, user_id, now + CONFIRM_TTL, request_deadline,
+        )
 
     async def handle(self, message: Message, source: Source, user_id: int, *, confirmed=False) -> None:
         key = (message.chat.id, source.url)
         lock = self.locks.setdefault(key, asyncio.Lock())
-        show_bot_link = user_id != self.settings.admin_user_id and user_id not in self.settings.caption_exempt_user_ids
+        show_bot_link = not self.settings.has_premium(user_id)
+        request_deadline = self.cooldowns.get(user_id)
         try:
             async with lock:
                 previously_sent = await self.resend(message, source, show_bot_link=show_bot_link)
@@ -202,7 +207,7 @@ class MediaHandler:
                     if not confirmed and not previously_sent:
                         duration = await self.downloader.preflight(source, folder)
                         if duration and estimated_bytes(duration, PREFLIGHT_KBPS) > self.settings.target_bytes:
-                            await self.warn(message, source, user_id, duration)
+                            await self.warn(message, source, user_id, duration, request_deadline)
                             if not self.settings.auto_proceed:
                                 return
                     await message.answer("Скачиваю…")
@@ -268,11 +273,8 @@ class MediaHandler:
         video = None if is_image else await self.compressor.probe(path)
         was_compressed = original_size > self.settings.target_bytes
         if was_compressed:
-            label = "Изображение" if is_image else "Видео"
-            await message.answer(
-                f"{label} {size_text(original_size)}, сжимаю до ~{self.settings.target_size_mb} MB. "
-                "Это может занять несколько минут."
-            )
+            label = "изображение" if is_image else "видео"
+            await message.answer(f"Сжимаю {label}… Это может занять несколько минут.")
             if video is None:
                 path = await self.compressor.compress_image(path, folder)
             else:

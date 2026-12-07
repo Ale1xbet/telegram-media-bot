@@ -8,7 +8,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 
 from config import Settings
-from handlers.media import AccessMiddleware, MediaHandler
+from handlers.media import MediaHandler, TaskMiddleware
 from services.cleanup import TempJobs
 from services.compress import Compressor
 from services.download import Downloader
@@ -31,7 +31,7 @@ async def main() -> None:
     async with Storage(settings.database_path) as storage:
         handler = MediaHandler(settings, jobs, Downloader(settings), Compressor(settings), storage)
         dispatcher = Dispatcher()
-        middleware = AccessMiddleware(settings)
+        middleware = TaskMiddleware()
         handler.router.message.outer_middleware(middleware)
         handler.router.callback_query.outer_middleware(middleware)
         dispatcher.include_router(handler.router)

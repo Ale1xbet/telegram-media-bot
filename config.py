@@ -25,11 +25,17 @@ class Settings(BaseSettings):
     target_size_mb: int = Field(default=45, ge=1, le=45)
     cookies_file: Path | None = None
     auto_proceed: bool = False
-    antiflood_requests: PositiveInt = 5
-    antiflood_window_sec: PositiveInt = 60
-    allowed_user_ids: set[int] = Field(default_factory=set)
+    premium_user_ids: set[PositiveInt] = Field(default_factory=set)
+    # Existing deployments can migrate these IDs to PREMIUM_USER_IDS at their next update.
+    allowed_user_ids: set[PositiveInt] = Field(default_factory=set)
     admin_user_id: PositiveInt | None = None
     caption_exempt_user_ids: set[PositiveInt] = Field(default_factory=set)
+
+    def has_premium(self, user_id: int) -> bool:
+        return (
+            user_id == self.admin_user_id or user_id in self.premium_user_ids
+            or user_id in self.allowed_user_ids or user_id in self.caption_exempt_user_ids
+        )
 
     @field_validator("cookies_file", mode="before")
     @classmethod
